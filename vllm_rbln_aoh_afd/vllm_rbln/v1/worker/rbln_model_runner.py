@@ -118,6 +118,7 @@ from vllm_rbln.lora.inputs import LoRAInputs
 from vllm_rbln.lora.mask import LoRAMask
 from vllm_rbln.v1.attention.backends.flash_attention import (
     RBLNFlashAttentionMetadataBuilder,
+    _get_duo_attention_config,
 )
 from vllm_rbln.v1.kv_cache import RBLNSlidingWindowSpec
 from vllm_rbln.v1.sample import RBLNSampler
@@ -3108,6 +3109,21 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
         return draft_token_ids
 
     def load_model(self) -> None:
+        reorder_config = None
+        if envs.VLLM_RBLN_DUO_REORDER_HEADS:
+            reorder_config = _get_duo_attention_config(self.vllm_config)
+            if reorder_config is None:
+                raise ValueError("Duo head reordering requires a DuoAttention policy")
+            if (
+                self.model_config.hf_config.model_type != "qwen3"
+                or self.model_config.quantization is not None
+                or self.lora_config is not None
+                or self.speculative_config is not None
+            ):
+                raise ValueError(
+                    "Duo head reordering requires unquantized Qwen3 without "
+                    "LoRA or speculative decoding"
+                )
         logger.info("Starting to load model %s...", self.model_config.model)
         model_loader = get_model_loader(self.load_config)
         if not hasattr(self, "model"):
@@ -3118,6 +3134,11 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
         else:
             logger.info("Model was already initialized. Loading weights inplace...")
             model_loader.load_weights(self.model, model_config=self.model_config)
+
+        if reorder_config is not None:
+            from vllm_rbln.duo_attention_reorder import reorder_duo_attention_weights
+
+            reorder_duo_attention_weights(self.model, reorder_config)
 
         self.model = self.get_model().eval()
         self.compute_logits_model = self.model

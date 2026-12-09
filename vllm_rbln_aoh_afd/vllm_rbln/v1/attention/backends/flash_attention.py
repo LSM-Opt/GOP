@@ -1533,7 +1533,15 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
         streaming_heads = tuple(
             h for h in range(self.num_kv_heads) if h not in original_retrieval_heads
         )
-        self.duo_retrieval_heads = original_retrieval_heads
+        order = getattr(self, "duo_head_order", None)
+        if order is not None and order != original_retrieval_heads + streaming_heads:
+            raise ValueError("Duo projection head order does not match the policy")
+
+        self.duo_retrieval_heads = (
+            tuple(range(len(original_retrieval_heads)))
+            if order is not None
+            else original_retrieval_heads
+        )
         self.head_kv_caches = []
         if self.duo_retrieval_heads:
 
