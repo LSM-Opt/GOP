@@ -88,18 +88,31 @@ def _get_duo_attention_config(
     return config
 
 
-def _duo_attention_by_head(
+def _pack_attention_heads(tensor: torch.Tensor, heads: tuple[int, ...]) -> torch.Tensor:
+    if heads == tuple(range(heads[0], heads[0] + len(heads))):
+        return tensor[:, heads[0] : heads[0] + len(heads)].contiguous()
+    return torch.cat([tensor[:, head : head + 1] for head in heads], dim=1)
+
+
+def _duo_attention_by_group(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    head_kv_caches: list[torch.Tensor],
+    group_kv_caches: list[torch.Tensor],
     retrieval_heads: tuple[int, ...],
     scale: torch.Tensor,
     metadata: "RBLNFlashAttentionMetadata",
 ) -> torch.Tensor:
     num_kv_heads = query.shape[1]
-    if len(head_kv_caches) != num_kv_heads:
-        raise ValueError("DuoAttention requires one cache per KV head")
+    streaming_heads = tuple(
+        head for head in range(num_kv_heads) if head not in retrieval_heads
+    )
+    head_groups = tuple(heads for heads in (retrieval_heads, streaming_heads) if heads)
+    if len(group_kv_caches) != len(head_groups) or any(
+        cache.shape[2] != len(heads)
+        for cache, heads in zip(group_kv_caches, head_groups)
+    ):
+        raise ValueError("DuoAttention requires one packed cache per policy group")
     triton_ops = torch.ops.rbln_triton_ops
     is_decode = query.shape[-2] == 1
     retrieval_op = (
@@ -108,7 +121,7 @@ def _duo_attention_by_head(
         else triton_ops.flash_causal_attention_naive_prefill
     )
     streaming_op = None
-    if len(retrieval_heads) != num_kv_heads:
+    if streaming_heads:
         assert metadata.duo_cache_marker is not None
         assert metadata.duo_cache_seq_lens is not None
         assert metadata.duo_cache_offsets is not None
@@ -125,12 +138,11 @@ def _duo_attention_by_head(
         else:
             streaming_op = triton_ops.streaming_llm_attention_naive_prefill_window
     outputs = []
-    for head in range(num_kv_heads):
-        q = query[:, head : head + 1].contiguous()
-        k = key[:, head : head + 1].contiguous()
-        v = value[:, head : head + 1].contiguous()
-        cache = head_kv_caches[head]
-        if head in retrieval_heads:
+    for heads, cache in zip(head_groups, group_kv_caches):
+        q = _pack_attention_heads(query, heads)
+        k = _pack_attention_heads(key, heads)
+        v = _pack_attention_heads(value, heads)
+        if heads == retrieval_heads:
             out = retrieval_op(
                 q,
                 k,
@@ -154,7 +166,15 @@ def _duo_attention_by_head(
                 scale,
             )
         outputs.append(out)
-    return torch.cat(outputs, dim=1)
+    packed_order = retrieval_heads + streaming_heads
+    if packed_order == tuple(range(num_kv_heads)):
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1)
+
+    by_head = {}
+    for heads, output in zip(head_groups, outputs):
+        for index, head in enumerate(heads):
+            by_head[head] = output[:, index : index + 1]
+    return torch.cat([by_head[head] for head in range(num_kv_heads)], dim=1)
 
 
 @torch.library.custom_op(
@@ -1507,25 +1527,33 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
             raise ValueError("DuoAttention cache initialization requires a policy")
         if layer_index is None:
             raise ValueError("DuoAttention cache initialization needs a layer index")
-        self.duo_retrieval_heads = config.retrieval_heads_for_layer(layer_index)
+        original_retrieval_heads = tuple(
+            sorted(config.retrieval_heads_for_layer(layer_index))
+        )
+        streaming_heads = tuple(
+            h for h in range(self.num_kv_heads) if h not in original_retrieval_heads
+        )
+        self.duo_retrieval_heads = original_retrieval_heads
         self.head_kv_caches = []
-        for head in range(self.num_kv_heads):
-            if head in self.duo_retrieval_heads:
-                head_cache = kv_cache[:, :, head : head + 1].clone(
-                    memory_format=torch.contiguous_format
-                )
-            else:
-                head_cache = kv_cache.new_zeros(
+        if self.duo_retrieval_heads:
+
+            indices = torch.tensor(
+                original_retrieval_heads, dtype=torch.long, device=kv_cache.device
+            )
+            self.head_kv_caches.append(kv_cache.index_select(2, indices).contiguous())
+        if streaming_heads:
+            self.head_kv_caches.append(
+                kv_cache.new_zeros(
                     (
                         2,
                         1,
-                        1,
+                        len(streaming_heads),
                         1,
                         config.streaming_cache_size,
                         kv_cache.shape[-1],
                     )
                 )
-            self.head_kv_caches.append(head_cache)
+            )
 
     def forward(
         self,
@@ -1613,7 +1641,7 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
 
         if self.duo_attention_config is not None:
             assert attn_metadata.head_kv_caches is not None
-            attn_output = _duo_attention_by_head(
+            attn_output = _duo_attention_by_group(
                 query,
                 key,
                 value,
