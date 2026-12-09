@@ -304,6 +304,15 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
         # self.model: nn.Module  # Set after load_model
         # Initialize in initialize_kv_cache
         self.kv_caches: list[torch.Tensor] = []
+        self.head_kv_caches: dict[str, list[torch.Tensor]] = {}
+        if envs.VLLM_RBLN_DUO_ATTENTION_CONFIG is not None and (
+            self.vllm_config.kv_transfer_config is not None
+            or self.speculative_config is not None
+        ):
+            raise ValueError(
+                "DuoAttention does not support KV transfer or "
+                "speculative decoding"
+            )
         # indexes: [kv_cache_group_id][attn_group]
         self.attn_groups: list[list[AttentionGroup]] = []
         # self.kv_cache_config: KVCacheConfig
@@ -2169,6 +2178,8 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
 
             for attn_metadatum in attn_metadata.values():
                 attn_metadatum.kv_caches = self.kv_caches
+                if envs.VLLM_RBLN_DUO_ATTENTION_CONFIG is not None:
+                    attn_metadatum.head_kv_caches = self.head_kv_caches
             num_input_tokens = total_num_scheduled_tokens
             input_ids = input_ids[:num_input_tokens]
             positions = positions[:num_input_tokens]
@@ -2578,6 +2589,8 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
             if attn_metadata is not None:
                 for attn_metadatum in attn_metadata.values():
                     attn_metadatum.kv_caches = self.kv_caches
+                    if envs.VLLM_RBLN_DUO_ATTENTION_CONFIG is not None:
+                        attn_metadatum.head_kv_caches = self.head_kv_caches
 
             # FIXME(jiwoo.park) This is a temporary workaround;
             # we must resolve the batch dimension.
@@ -3894,6 +3907,13 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
         if not self.model_config.enforce_eager and envs.VLLM_RBLN_COMPILE_MODEL:
             for kv_cache in self.kv_caches:
                 self.compile_context.mark_static_address(kv_cache)
+            if envs.VLLM_RBLN_DUO_ATTENTION_CONFIG is not None:
+                for layer_name, kv_cache in kv_caches.items():
+                    layer = self.compilation_config.static_forward_context[layer_name]
+                    layer.impl.initialize_head_kv_caches(kv_cache, layer.layer_index)
+                    self.head_kv_caches[layer_name] = layer.impl.head_kv_caches
+                    for cache_input in layer.impl.head_kv_caches:
+                        self.compile_context.mark_static_address(cache_input)
 
         return kv_caches
 

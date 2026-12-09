@@ -36,9 +36,125 @@ if TYPE_CHECKING:
 
 import vllm_rbln.rbln_envs as envs
 import vllm_rbln.utils as rbln_utils
+from vllm_rbln.duo_attention import (
+    DUO_SINK_SIZE,
+    DuoAttentionConfig,
+    load_duo_attention_config,
+)
 from vllm_rbln.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+def _get_duo_attention_config(
+    vllm_config: VllmConfig,
+) -> DuoAttentionConfig | None:
+    path = envs.VLLM_RBLN_DUO_ATTENTION_CONFIG
+    if path is None:
+        return None
+    parallel = vllm_config.parallel_config
+    scheduler = vllm_config.scheduler_config
+    cache = vllm_config.cache_config
+    if (
+        parallel.tensor_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or envs.VLLM_RBLN_TP_SIZE != 1
+        or scheduler.max_num_seqs != 1
+        or cache.enable_prefix_caching
+        or not scheduler.enable_chunked_prefill
+    ):
+        raise ValueError(
+            "DuoAttention requires TP=PP=1, max_num_seqs=1, "
+            "chunked prefill, and enable_prefix_caching=False"
+        )
+    config = load_duo_attention_config(
+        path,
+        vllm_config.model_config.get_num_layers(parallel),
+        vllm_config.model_config.get_num_kv_heads(parallel),
+    )
+    chunk = scheduler.max_num_batched_tokens
+    if chunk <= 1:
+        raise ValueError("DuoAttention requires max_num_batched_tokens > 1")
+    if config.has_streaming_heads and (
+        config.streaming_cache_size % chunk != 0
+        or config.streaming_cache_size + chunk > 32767
+        or config.streaming_cache_size > cache.block_size
+    ):
+        raise ValueError(
+            "DuoAttention streaming_cache_size must be divisible by "
+            "max_num_batched_tokens, must not exceed block_size, "
+            "and cache size + chunk size must fit in int16"
+        )
+    return config
+
+
+def _duo_attention_by_head(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    head_kv_caches: list[torch.Tensor],
+    retrieval_heads: tuple[int, ...],
+    scale: torch.Tensor,
+    metadata: "RBLNFlashAttentionMetadata",
+) -> torch.Tensor:
+    num_kv_heads = query.shape[1]
+    if len(head_kv_caches) != num_kv_heads:
+        raise ValueError("DuoAttention requires one cache per KV head")
+    triton_ops = torch.ops.rbln_triton_ops
+    is_decode = query.shape[-2] == 1
+    retrieval_op = (
+        triton_ops.flash_causal_attention_naive_decode
+        if is_decode
+        else triton_ops.flash_causal_attention_naive_prefill
+    )
+    streaming_op = None
+    if len(retrieval_heads) != num_kv_heads:
+        assert metadata.duo_cache_marker is not None
+        assert metadata.duo_cache_seq_lens is not None
+        assert metadata.duo_cache_offsets is not None
+        assert metadata.duo_block_tables is not None
+
+        if metadata.duo_cache_marker.shape[0] == 1:
+            streaming_op = (
+                triton_ops.sliding_window_attention_naive_decode
+                if is_decode
+                else triton_ops.sliding_window_attention_naive_prefill
+            )
+        elif is_decode:
+            streaming_op = triton_ops.streaming_llm_attention_naive_decode
+        else:
+            streaming_op = triton_ops.streaming_llm_attention_naive_prefill_window
+    outputs = []
+    for head in range(num_kv_heads):
+        q = query[:, head : head + 1].contiguous()
+        k = key[:, head : head + 1].contiguous()
+        v = value[:, head : head + 1].contiguous()
+        cache = head_kv_caches[head]
+        if head in retrieval_heads:
+            out = retrieval_op(
+                q,
+                k,
+                v,
+                cache,
+                scale,
+                metadata.seq_lens,
+                metadata.block_tables,
+                scale,
+            )
+        else:
+            out = streaming_op(
+                q,
+                k,
+                v,
+                cache,
+                metadata.duo_cache_seq_lens,
+                metadata.duo_cache_offsets,
+                scale,
+                metadata.duo_block_tables,
+                scale,
+            )
+        outputs.append(out)
+    return torch.cat(outputs, dim=1)
 
 
 @torch.library.custom_op(
@@ -1013,6 +1129,11 @@ class RBLNFlashAttentionMetadata:
     # For RBLN Attention
     attn_masks: torch.Tensor | None = None
     kv_caches: list[torch.Tensor] | None = None
+    head_kv_caches: dict[str, list[torch.Tensor]] | None = None
+    duo_cache_seq_lens: torch.Tensor | None = None
+    duo_cache_offsets: torch.Tensor | None = None
+    duo_block_tables: torch.Tensor | None = None
+    duo_cache_marker: torch.Tensor | None = None
     # for sliding window attention
     cache_seq_lens: torch.Tensor | None = None
     cache_offsets: torch.Tensor | None = None
@@ -1061,6 +1182,8 @@ class RBLNFlashAttentionMetadataBuilder(
 
         self.is_causal = envs.VLLM_RBLN_FLASH_CAUSAL_ATTN
         self.is_batch_attention_opt = envs.VLLM_RBLN_BATCH_ATTN_OPT
+
+        self.duo_attention_config = _get_duo_attention_config(vllm_config)
 
     def reorder_batch(
         self, input_batch: "InputBatch", scheduler_output: "SchedulerOutput"
@@ -1170,6 +1293,40 @@ class RBLNFlashAttentionMetadataBuilder(
         cache_offsets = None
         local_block_tables = None
         swa_attn_masks = None
+        duo_cache_seq_lens = None
+        duo_cache_offsets = None
+        duo_block_tables = None
+        duo_cache_marker = None
+        duo_config = getattr(self, "duo_attention_config", None)
+        if duo_config is not None and duo_config.has_streaming_heads:
+            capacity = duo_config.streaming_cache_size
+            prefix = num_computed_tokens[:num_reqs].view(-1, 1)
+            valid_query_lens = query_seq_lens[:num_reqs].view(-1, 1)
+            filled = int(prefix[0, 0]) >= capacity
+            if (
+                not filled
+                and is_prefills[0]
+                and int(prefix[0, 0]) + self.chunked_prefill_size > capacity
+            ):
+                raise ValueError(
+                    "DuoAttention prefill must not cross the initial "
+                    "streaming cache-fill boundary"
+                )
+            start = torch.clamp(prefix, max=capacity)
+            if filled:
+                start = start - DUO_SINK_SIZE
+            duo_cache_seq_lens = start.to(dtype=torch.int16, device=self.device)
+            duo_cache_offsets = (start + valid_query_lens).to(
+                dtype=torch.int16, device=self.device
+            )
+            duo_block_tables = torch.zeros_like(
+                block_tables_tensor[..., :1],
+                dtype=torch.int32,
+                device=self.device,
+            )
+            duo_cache_marker = torch.zeros(
+                2 if filled else 1, dtype=torch.int32, device=self.device
+            )
         if sliding_window := getattr(self.kv_cache_spec, "sliding_window", None):
             num_computed_tokens = (
                 num_computed_tokens[:num_reqs].view(-1, 1).to(torch.int16)
@@ -1202,7 +1359,9 @@ class RBLNFlashAttentionMetadataBuilder(
             seq_lens=seq_lens_tensor.to(self.device)
             if not self.is_batch_attention_opt or is_prefills[0]
             else seq_idx.to(self.device),
-            block_tables=block_tables_tensor.to(self.device),
+            block_tables=block_tables_tensor.to(dtype=torch.int16, device=self.device)
+            if duo_config is not None
+            else block_tables_tensor.to(self.device),
             slot_mapping=slot_mapping,
             use_cascade=False,
             common_prefix_len=common_prefix_len,
@@ -1210,6 +1369,10 @@ class RBLNFlashAttentionMetadataBuilder(
             cu_prefix_query_lens=cu_prefix_query_lens,
             prefix_kv_lens=prefix_kv_lens,
             suffix_kv_lens=suffix_kv_lens,
+            duo_cache_seq_lens=duo_cache_seq_lens,
+            duo_cache_offsets=duo_cache_offsets,
+            duo_block_tables=duo_block_tables,
+            duo_cache_marker=duo_cache_marker,
             prefix_scheduler_metadata=prefix_scheduler_metadata,
             attn_masks=attn_masks,
             cache_seq_lens=cache_seq_lens.to(self.device)
@@ -1313,6 +1476,57 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
             self.sinks is None
         )
 
+        self.duo_attention_config = _get_duo_attention_config(vllm_config)
+        self.duo_retrieval_heads: tuple[int, ...] = ()
+        self.head_kv_caches: list[torch.Tensor] = []
+        if self.duo_attention_config is not None and (
+            not envs.VLLM_RBLN_COMPILE_MODEL
+            or self.enforce_eager
+            or not envs.VLLM_RBLN_USE_CUSTOM_KERNEL
+            or not self.is_causal
+            or self.is_normal
+            or self.is_batch_attention_opt
+            or self.sliding_window is not None
+            or self.sinks is not None
+        ):
+            raise ValueError(
+                "DuoAttention requires compiled custom flash causal attention, "
+                "block_size != max_model_len, and no batch attention "
+                "optimization, sinks, or sliding window"
+            )
+
+    def initialize_head_kv_caches(
+        self, kv_cache: torch.Tensor, layer_index: int | None = None
+    ) -> None:
+        if kv_cache.ndim != 6 or kv_cache.shape[2] != self.num_kv_heads:
+            raise ValueError("Unexpected KV cache shape for DuoAttention")
+        if kv_cache.shape[1] > 32768:
+            raise ValueError("DuoAttention physical block indices exceed int16 range")
+        config = self.duo_attention_config
+        if config is None:
+            raise ValueError("DuoAttention cache initialization requires a policy")
+        if layer_index is None:
+            raise ValueError("DuoAttention cache initialization needs a layer index")
+        self.duo_retrieval_heads = config.retrieval_heads_for_layer(layer_index)
+        self.head_kv_caches = []
+        for head in range(self.num_kv_heads):
+            if head in self.duo_retrieval_heads:
+                head_cache = kv_cache[:, :, head : head + 1].clone(
+                    memory_format=torch.contiguous_format
+                )
+            else:
+                head_cache = kv_cache.new_zeros(
+                    (
+                        2,
+                        1,
+                        1,
+                        1,
+                        config.streaming_cache_size,
+                        kv_cache.shape[-1],
+                    )
+                )
+            self.head_kv_caches.append(head_cache)
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -1397,7 +1611,18 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
         # attn_output = [batch,H,4,L,D]
         assert kv_cache is not None
 
-        if self.sliding_window is not None:
+        if self.duo_attention_config is not None:
+            assert attn_metadata.head_kv_caches is not None
+            attn_output = _duo_attention_by_head(
+                query,
+                key,
+                value,
+                attn_metadata.head_kv_caches[layer.layer_name],
+                self.duo_retrieval_heads,
+                self.scale,
+                attn_metadata,
+            )
+        elif self.sliding_window is not None:
             assert self.sliding_window == kv_cache.size(-2), (
                 "SWA kernel_block_size must match window_size"
             )
@@ -1693,7 +1918,11 @@ class RBLNFlashAttentionImpl(AttentionImpl[RBLNFlashAttentionMetadata]):
 
         # 2. attention output reshape for attention backend return
         # attn_output = [batch,H*4,L,D] -> [batch,L,H*4,D] -> [batch,L,H*4*D]
-        if self.enforce_eager or not envs.VLLM_RBLN_COMPILE_MODEL:
+        if (
+            self.enforce_eager
+            or not envs.VLLM_RBLN_COMPILE_MODEL
+            or self.duo_attention_config is not None
+        ):
             attn_output = attn_output.reshape(
                 b_size, self.num_heads, q_len, self.head_size
             ).transpose(1, 2)
