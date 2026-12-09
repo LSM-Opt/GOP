@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     VLLM_RBLN_DECODE_BATCH_BUCKET_LIMIT: int = 1
     VLLM_RBLN_DECODE_BATCH_BUCKET_MANUAL_BUCKETS: list[int] = []
     VLLM_RBLN_USE_CUSTOM_KERNEL: bool = False
+    VLLM_RBLN_DUO_ATTENTION_CONFIG: str | None = None
     VLLM_RBLN_AUTO_PORT: bool = True
 
 
@@ -252,6 +253,9 @@ environment_variables = {
     "VLLM_RBLN_USE_CUSTOM_KERNEL": (
         lambda: os.environ.get("RBLN_USE_CUSTOM_KERNEL", "False").lower()
         in ("true", "1")
+    ),
+    "VLLM_RBLN_DUO_ATTENTION_CONFIG": (
+        lambda: os.environ.get("VLLM_RBLN_DUO_ATTENTION_CONFIG") or None
     ),
     "VLLM_RBLN_PROFILER": (
         lambda: os.environ.get("RBLN_PROFILER", "False").lower() in ("true", "1")
