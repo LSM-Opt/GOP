@@ -68,3 +68,4 @@ def register_ops():
         from vllm_rbln.triton_kernels import flash_attention  # noqa
         from vllm_rbln.triton_kernels import flash_causal_attention  # noqa
         from vllm_rbln.triton_kernels import sliding_window_attention  # noqa
+        from vllm_rbln.triton_kernels import streaming_llm_attention  # noqa
