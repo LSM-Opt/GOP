@@ -58,6 +58,18 @@ def undo_uncomputed_block_caching(
 
 
 class RBLNScheduler(Scheduler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._deferred_kv_blocks: dict[str, KVCacheBlocks] = {}
+
+    def _preempt_request(self, request: Request, timestamp: float) -> None:
+        self._deferred_kv_blocks.pop(request.request_id, None)
+        super()._preempt_request(request, timestamp)
+
+    def _free_request(self, request: Request):
+        self._deferred_kv_blocks.pop(request.request_id, None)
+        return super()._free_request(request)
+
     def schedule(self) -> SchedulerOutput:
         # Copied from vllm.v1.core.sched.Scheduler.schedule: https://github.com/vllm-project/vllm/blob/v0.13.0/vllm/v1/core/sched/scheduler.py#L216-L757
         # The only differences are:
@@ -561,7 +573,11 @@ class RBLNScheduler(Scheduler):
                 # Without clearing it here, an assertion error would occur
                 # because a block hash would already exist.
                 for req in scheduled_running_reqs:
-                    req_to_new_blocks.pop(req.request_id)
+                    blocks = req_to_new_blocks.pop(req.request_id)
+                    pending = self._deferred_kv_blocks.get(req.request_id)
+                    self._deferred_kv_blocks[req.request_id] = (
+                        blocks if pending is None else pending + blocks
+                    )
                     num_scheduled_tokens.pop(req.request_id)
                     req.spec_token_ids = scheduled_spec_decode_tokens.pop(
                         req.request_id, []
@@ -625,6 +641,12 @@ class RBLNScheduler(Scheduler):
             ]
 
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
+            for req in scheduled_running_reqs:
+                pending = self._deferred_kv_blocks.pop(req.request_id, None)
+                if pending is not None:
+                    req_to_new_blocks[req.request_id] = (
+                        pending + req_to_new_blocks[req.request_id]
+                    )
             cached_reqs_data = self._make_cached_request_data(
                 scheduled_running_reqs,
                 scheduled_resumed_reqs,
