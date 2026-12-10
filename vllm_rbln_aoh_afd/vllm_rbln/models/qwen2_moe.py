@@ -15,7 +15,37 @@
 import torch
 import torch.nn.functional as F
 from vllm.distributed import tensor_model_parallel_all_reduce
-from vllm.model_executor.models.qwen2_moe import Qwen2MoeSparseMoeBlock
+from vllm.model_executor.models.qwen2_moe import (
+    Qwen2MoeDecoderLayer,
+    Qwen2MoeSparseMoeBlock,
+)
+
+
+def qwen2_moe_decoder_forward_attention(
+    self: Qwen2MoeDecoderLayer,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if residual is None:
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+    else:
+        hidden_states, residual = self.input_layernorm(hidden_states, residual)
+
+    hidden_states = self.self_attn(
+        positions=positions,
+        hidden_states=hidden_states,
+    )
+    hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+    return hidden_states, residual
+
+
+def qwen2_moe_decoder_forward_ffn(
+    self: Qwen2MoeDecoderLayer,
+    hidden_states: torch.Tensor,
+) -> torch.Tensor:
+    return self.mlp(hidden_states)
 
 
 def __qwen2_moe_forward_v10(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -62,3 +92,5 @@ def __qwen2_moe_forward_v12(self, hidden_states: torch.Tensor) -> torch.Tensor:
 # FIXME(RBLN) - v10 -> v12 migration
 # Qwen2MoeSparseMoeBlock.forward = __qwen2_moe_forward_v10
 Qwen2MoeSparseMoeBlock.forward = __qwen2_moe_forward_v12
+Qwen2MoeDecoderLayer.forward_attention = qwen2_moe_decoder_forward_attention
+Qwen2MoeDecoderLayer.forward_ffn = qwen2_moe_decoder_forward_ffn
