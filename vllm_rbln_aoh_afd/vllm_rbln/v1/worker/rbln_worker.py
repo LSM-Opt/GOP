@@ -1,0 +1,487 @@
+# Copyright 2025 Rebellions Inc. All rights reserved.
+
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at:
+
+#     http://www.apache.org/licenses/LICENSE-2.0
+
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""A RBLN worker class."""
+
+import copy
+import os
+from types import NoneType
+from typing import TYPE_CHECKING
+
+import torch
+
+try:
+    import torch.rbln
+
+    has_torch_rbln = True
+except ImportError:
+    has_torch_rbln = False
+
+import torch.nn as nn
+from vllm.config import VllmConfig
+from vllm.distributed import (
+    ensure_model_parallel_initialized,
+    init_distributed_environment,
+    set_custom_all_reduce,
+)
+from vllm.distributed.kv_transfer import ensure_kv_transfer_initialized
+from vllm.distributed.parallel_state import get_pp_group
+from vllm.lora.request import LoRARequest
+from vllm.model_executor import set_random_seed
+from vllm.platforms import current_platform
+from vllm.sequence import IntermediateTensors
+from vllm.tasks import SupportedTask
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.outputs import (
+    EMPTY_MODEL_RUNNER_OUTPUT,
+    AsyncModelRunnerOutput,
+    DraftTokenIds,
+    ModelRunnerOutput,
+)
+from vllm.v1.utils import report_usage_stats
+from vllm.v1.worker.worker_base import WorkerBase
+
+import vllm_rbln.rbln_envs as envs
+from vllm_rbln.logger import init_logger
+from vllm_rbln.v1.worker.rbln_model_runner import RBLNModelRunner
+from vllm_rbln.v1.worker.utils import (
+    estimate_available_memory,
+    set_cpu_affinity,
+    set_omp_num_threads,
+)
+
+logger = init_logger(__name__)
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+
+
+class RBLNWorker(WorkerBase):
+    """A worker class that executes the model on RBLN NPUs."""
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        local_rank: int,
+        rank: int,
+        distributed_init_method: str,
+        is_driver_worker: bool = False,
+    ) -> None:
+        super().__init__(
+            vllm_config=vllm_config,
+            local_rank=local_rank,
+            rank=rank,
+            distributed_init_method=distributed_init_method,
+            is_driver_worker=is_driver_worker,
+        )
+        self.device = torch.device(current_platform.device_type)
+
+        self.local_world_size = (
+            self.parallel_config.world_size // envs.VLLM_RBLN_NUM_RAY_NODES
+        )
+
+        self._init_device_env()
+
+        if self.model_config.trust_remote_code:
+            # note: lazy import to avoid importing torch before initializing
+            from vllm.utils.import_utils import init_cached_hf_modules
+
+            init_cached_hf_modules()
+
+        # Buffers saved before sleep
+        self._sleep_saved_buffers: dict[str, torch.Tensor] = {}
+
+        profiler_config = vllm_config.profiler_config
+        # Set up profiler if profiling is enabled
+        if profiler_config.torch_profiler_dir:
+            torch_profiler_trace_dir = profiler_config.torch_profiler_dir
+            logger.info(
+                "Profiling enabled. Traces will be saved to: %s",
+                torch_profiler_trace_dir,
+            )
+            logger.debug(
+                "Profiler config: record_shapes=%s,"
+                "profile_memory=%s,with_stack=%s,with_flops=%s,use_gzip=%s",
+                profiler_config.torch_profiler_record_shapes,
+                profiler_config.torch_profiler_with_memory,
+                profiler_config.torch_profiler_with_stack,
+                profiler_config.torch_profiler_with_flops,
+                profiler_config.torch_profiler_use_gzip,
+            )
+            self.profiler = torch.profiler.profile(
+                activities=[
+                    torch.profiler.ProfilerActivity.CPU,
+                ],
+                record_shapes=profiler_config.torch_profiler_record_shapes,
+                profile_memory=profiler_config.torch_profiler_with_memory,
+                with_stack=profiler_config.torch_profiler_with_stack,
+                with_flops=profiler_config.torch_profiler_with_flops,
+                on_trace_ready=torch.profiler.tensorboard_trace_handler(
+                    torch_profiler_trace_dir,
+                    worker_name=f"{vllm_config.instance_id}-rank-{self.rank}",
+                    use_gzip=profiler_config.torch_profiler_use_gzip,
+                ),
+            )
+        else:
+            self.profiler = None
+
+        self.parallel_config.disable_custom_all_reduce = True
+
+    def sleep(self, level: int = 1) -> None:
+        logger.warning("sleep mode is not supported on RBLN, ignore it.")
+        pass
+
+    def wake_up(self, tags: list[str] | None = None) -> None:
+        logger.warning("sleep mode is not supported on RBLN, ignore it.")
+        pass
+
+    def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:
+        self.cache_config.num_gpu_blocks = num_gpu_blocks
+        self.cache_config.num_cpu_blocks = num_cpu_blocks
+
+    def _init_device_env(self) -> None:
+        world_size = self.local_world_size
+        env_var = current_platform.device_control_env_var
+
+        total_device_count = world_size * envs.VLLM_RBLN_TP_SIZE
+
+        if env_var not in os.environ:
+            dev_begin = total_device_count * self.parallel_config.data_parallel_rank
+            dev_end = dev_begin + total_device_count
+            device_ids = [str(i) for i in range(dev_begin, dev_end)]
+            start_idx = self.local_rank * envs.VLLM_RBLN_TP_SIZE
+            end_idx = start_idx + envs.VLLM_RBLN_TP_SIZE
+            selected_devices = ",".join(device_ids[start_idx:end_idx])
+        else:
+            device_ids = os.environ[env_var].split(",")
+            assert len(device_ids) == world_size, (
+                f"device_ids: {device_ids} should have device count: {world_size}"
+            )
+            try:
+                device_id = int(device_ids[self.local_rank])
+                start_idx = device_id * envs.VLLM_RBLN_TP_SIZE
+                end_idx = start_idx + envs.VLLM_RBLN_TP_SIZE
+                device_ids = [str(i) for i in range(start_idx, end_idx)]
+                selected_devices = ",".join(device_ids)
+            except ValueError as e:
+                raise ValueError(
+                    f"device_ids: {device_ids} should be a list of integers"
+                ) from e
+
+        os.environ[env_var] = selected_devices
+        logger.info(
+            "Local rank: %d, Selected devices: %s",
+            self.local_rank,
+            selected_devices,
+        )
+
+    def init_device(self) -> None:
+        set_cpu_affinity(
+            self.rank,
+            self.local_rank,
+            self.parallel_config,
+        )
+
+        # Only set OMP_NUM_THREADS when TP > 1 or DP > 1
+        if (
+            self.parallel_config.tensor_parallel_size > 1
+            or self.parallel_config.data_parallel_size > 1
+        ):
+            # Use half of allocated CPUs to avoid oversubscription
+            allocated_cpus = len(os.sched_getaffinity(0))
+            num_threads = max(2, allocated_cpus // 2)
+            set_omp_num_threads(
+                self.rank,
+                self.local_rank,
+                num_threads,
+            )
+
+        # Initialize the distributed environment.
+        init_worker_distributed_environment(
+            self.vllm_config,
+            self.rank,
+            self.distributed_init_method,
+            self.local_rank,
+            current_platform.dist_backend,
+        )
+        # Set random seed.
+        set_random_seed(self.model_config.seed)
+
+        # Construct the model runner
+        self.model_runner: RBLNModelRunner = RBLNModelRunner(
+            self.vllm_config, self.device
+        )
+
+        if self.rank == 0:
+            # If usage stat is enabled, collect relevant info.
+            report_usage_stats(self.vllm_config)
+
+    def load_model(self):
+        self.model_runner.load_model()
+
+    @torch.inference_mode()
+    def determine_available_memory(self) -> int:
+        params_dict = dict(self.model_runner.model.named_parameters())
+        n_model_attentions = 0
+        n_model_experts = 0
+        device_name = current_platform.get_device_name().lower()
+        assert "rbln" in device_name
+
+        specialized_moe_decode = int(self.model_runner.specialized_moe_decode)
+        decode_batch_buckets_count = (
+            self.model_runner.bucketing_manager.decode_batch_buckets_count
+        )
+
+        num_runtimes = 1 + (1 + specialized_moe_decode) * decode_batch_buckets_count
+
+        if self.model_config.quantization is not None:
+            # FIXME(RBLN) - for now, mxfp4 quantization is only supported
+            assert self.model_config.quantization == "mxfp4"
+            if "ca" in device_name:
+                # ATOM DOES NOT support mxfp4 quantization, handled by bf16
+                nbits_per_param = 16
+                # mlp weight scale is merged into params
+                # FIXME(RBLN) - expert scale merged into expert weight param
+                # ratio scale vs weight = 1 : 16
+                ratio = 16 / 17
+            elif "cr" in device_name:
+                # REBEL can support mxfp4 quantization
+                nbits_per_param = 4
+                ratio = 1
+            else:
+                raise ValueError(
+                    "invalid RBLN architecture, candidates = [ATOM(ca), REBEL(cr)]"
+                )
+
+            # pack 2 mxfp4 elems into single uint8 elem
+            packed_num_elems = 8 // 4
+        else:
+            nbits_per_param = 16
+            packed_num_elems = 1
+            ratio = 1
+        for key, value in params_dict.items():
+            if value.dtype == torch.bfloat16:
+                n_model_attentions += value.numel()
+            else:
+                # quantized params is handled
+                n_model_experts += value.numel() * packed_num_elems * ratio
+
+        # NOTE - model parallel(tp, dp, ep, pp)
+        #        already applied into model params
+        n_model_params = n_model_attentions + n_model_experts
+
+        available_memory_estimate = estimate_available_memory(
+            model_config=self.model_config,
+            parallel_config=self.parallel_config,
+            # quantization : 4 (This is an ad-hoc value. Need to fix it)
+            nbits_per_param=nbits_per_param,
+            n_model_params=n_model_params,
+            num_runtimes=num_runtimes,
+            gpu_memory_utilization=self.cache_config.gpu_memory_utilization,
+        )
+
+        logger.info(
+            "available_memory_estimate = %.2f GB", available_memory_estimate / 10**9
+        )
+
+        return available_memory_estimate
+
+    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+        return self.model_runner.get_kv_cache_spec()
+
+    def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+        """Allocate RBLN KV cache with the specified kv_cache_config."""
+        self.model_runner.initialize_kv_cache(kv_cache_config)
+
+    def compile_or_warm_up_model(self) -> None:
+        if self.parallel_config.data_parallel_size > 1:
+            if envs.VLLM_RBLN_DP_IMPL == "padded_decode":
+                max_num_batched_tokens = self.scheduler_config.max_num_batched_tokens
+                max_num_seqs = self.scheduler_config.max_num_seqs
+                # TODO: consider relaxing this constraint
+                assert max_num_batched_tokens % max_num_seqs == 0, (
+                    "max_num_batched_tokens must be divisible by max_num_seqs"
+                )
+            elif envs.VLLM_RBLN_DP_IMPL == "dummy_prefill":
+                raise ValueError(
+                    "dummy_prefill is not supported in v1 worker"
+                    "and will be deprecated in the future"
+                )
+            self.model_runner.prepare_dummy_run()
+
+        if (
+            self.model_config.enforce_eager
+            or not envs.VLLM_RBLN_COMPILE_MODEL
+            or not envs.VLLM_RBLN_ENABLE_WARM_UP
+        ):
+            logger.warning("skipping compile_or_warm_up_model")
+            return
+
+        self.model_runner.warm_up_model()
+        # after completing model warm up, enable RBLN performance tracker
+        self.model_runner._enable_performance_tracker()
+
+    def get_model(self) -> nn.Module:
+        return self.model_runner.get_model()
+
+    def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
+        return self.model_runner.get_supported_tasks()
+
+    @torch.inference_mode()
+    def sample_tokens(
+        self, grammar_output: "GrammarOutput | None"
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        return self.model_runner.sample_tokens(grammar_output)
+
+    @torch.inference_mode()
+    def execute_model(
+        self,
+        scheduler_output: "SchedulerOutput",
+    ) -> ModelRunnerOutput | None:
+        intermediate_tensors = None
+        forward_pass = scheduler_output.total_num_scheduled_tokens > 0
+        if forward_pass and not get_pp_group().is_first_rank:
+            # NOTE - DO NOT all_gather_group for RBLN pp
+            intermediate_tensors = IntermediateTensors(
+                get_pp_group().recv_tensor_dict()
+            )
+
+        output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        if isinstance(output, ModelRunnerOutput | NoneType):
+            return output
+
+        assert isinstance(output, IntermediateTensors)
+        parallel_config = self.vllm_config.parallel_config
+        assert (
+            parallel_config.distributed_executor_backend != ("external_launcher")
+            and not get_pp_group().is_last_rank
+        )
+
+        # NOTE - DO NOT all_gather_group for RBLN pp
+        get_pp_group().send_tensor_dict(output.tensors)
+        kv_connector_output = output.kv_connector_output
+        if not kv_connector_output:
+            return None
+
+        # In case of PP with kv transfer, we need to pass through the
+        # kv_connector_output
+        if (
+            not kv_connector_output.finished_sending
+            and not kv_connector_output.finished_recving
+        ):
+            return EMPTY_MODEL_RUNNER_OUTPUT
+
+        output = copy.copy(EMPTY_MODEL_RUNNER_OUTPUT)
+        output.kv_connector_output = kv_connector_output
+        return output
+
+    def take_draft_token_ids(self) -> DraftTokenIds | None:
+        return self.model_runner.take_draft_token_ids()
+
+    def profile(self, is_start: bool = True):
+        if self.profiler is None:
+            raise RuntimeError("Profiler is not enabled.")
+        if is_start:
+            self.profiler.start()
+        else:
+            self.profiler.stop()
+            # only print profiler results on rank 0
+            if self.local_rank == 0:
+                print(
+                    self.profiler.key_averages().table(sort_by="self_cuda_time_total")
+                )
+
+    def execute_dummy_batch(self) -> None:
+        self.model_runner.dummy_run()
+
+    def add_lora(self, lora_request: LoRARequest) -> bool:
+        return self.model_runner.add_lora(lora_request)
+
+    def remove_lora(self, lora_id: int) -> bool:
+        return self.model_runner.remove_lora(lora_id)
+
+    def list_loras(self) -> set[int]:
+        return self.model_runner.list_loras()
+
+    def pin_lora(self, lora_id: int) -> bool:
+        return self.model_runner.pin_lora(lora_id)
+
+    def check_health(self) -> None:
+        # worker will always be healthy as long as it's running.
+        return
+
+    def shutdown(self) -> None:
+        logger.info("v1 rbln_worker shutdown called")
+        if envs.VLLM_RBLN_METRICS:
+            if self.model_runner.performance_tracker:
+                self.model_runner.performance_tracker.print_final_stats()
+            if self.model_runner.sampler_performance_tracker:
+                self.model_runner.sampler_performance_tracker.print_final_stats()
+
+
+def init_worker_distributed_environment(
+    vllm_config: VllmConfig,
+    rank: int,
+    distributed_init_method: str | None = None,
+    local_rank: int = -1,
+    backend: str = "gloo",
+) -> None:
+    """Initialize the distributed environment."""
+    parallel_config = vllm_config.parallel_config
+    world_size = parallel_config.world_size
+
+    # Set envs for RCCL
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+
+    set_custom_all_reduce(not parallel_config.disable_custom_all_reduce)
+
+    if parallel_config.data_parallel_size > 1:
+        world_size_across_dp = parallel_config.world_size_across_dp
+        dp_rank = parallel_config.data_parallel_rank
+        rank_across_dp = dp_rank * world_size
+        rank_across_dp += rank
+        logger.info(
+            "world_size_across_dp = %s, rank_across_dp = %s",
+            world_size_across_dp,
+            rank_across_dp,
+        )
+        # consider across_dp
+        os.environ["LOCAL_RANK"] = str(rank_across_dp)
+        os.environ["WORLD_SIZE"] = str(world_size_across_dp)
+
+    new_backend = backend
+    if envs.VLLM_RBLN_AUTO_PORT:
+        if has_torch_rbln:
+            new_backend = "rbln-ccl"
+            os.environ["RCCL_PORT_GEN"] = "1"
+        else:
+            logger.warning(
+                "Cannot use auto port because torch-rbln is not installed. "
+                "You may need to install torch-rbln to use auto port feature."
+            )
+
+    init_distributed_environment(
+        world_size,
+        rank,
+        distributed_init_method,
+        local_rank,
+        backend=new_backend,
+    )
+
+    ensure_model_parallel_initialized(
+        parallel_config.tensor_parallel_size,
+        parallel_config.pipeline_parallel_size,
+    )
+
+    ensure_kv_transfer_initialized(vllm_config)

@@ -1,0 +1,47 @@
+name: CI / Utils / Get rebel-compiler version
+
+on:
+  workflow_call:
+    outputs:
+      compiler_version:
+        description: "compiler package version for vllm-rbln"
+        value: ${{ jobs.get-rebel-version.outputs.compiler_version }}
+
+jobs:
+  get-rebel-version:
+    runs-on: rbln-sw-k8s-general
+    outputs:
+      compiler_version: ${{ steps.get-compiler-version.outputs.COMPILER_VERSION }}
+    steps:
+    - name: Get latest run id of vllm-rbln workflow
+      id: get-run-id
+      env:
+        GH_TOKEN: ${{ secrets.GIT_PAT }}
+      run: |
+        RUN_ID=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+          -H "Accept: application/vnd.github+json" \
+          "https://api.github.com/repos/rbln-sw/vllm-rbln/actions/workflows/rbln_utils_set_compiler_version_ci.yaml/runs?status=success&per_page=1" \
+          | jq -r '.workflow_runs[0].id')
+        echo "Selected RUN_ID=${RUN_ID}"
+        
+        if [ "$RUN_ID" = "null" ] || [ -z "$RUN_ID" ]; then
+          echo "Error: No successful run found"
+          exit 1
+        fi
+        echo "RUN_ID=${RUN_ID}" >> $GITHUB_OUTPUT
+
+    - name: Restore compiler-version-for-vllm-rbln
+      uses: actions/download-artifact@v4
+      with:
+        name: compiler-version-for-vllm-rbln
+        repository: rbln-sw/vllm-rbln
+        github-token: ${{ secrets.GIT_PAT }}
+        run-id: ${{ steps.get-run-id.outputs.RUN_ID }}
+
+    - name: Set outputs for rebel-compiler version
+      id: get-compiler-version
+      run: |
+        set -a
+        source ./compiler-version-for-vllm-rbln
+        echo "rebel-compiler version: ${COMPILER_VERSION}"
+        echo "COMPILER_VERSION=${COMPILER_VERSION}" >> $GITHUB_OUTPUT
